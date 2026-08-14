@@ -1,104 +1,136 @@
 import os
 import shutil
+from pathlib import Path
+from typing import Callable
 
-# Папки, которые мы пропускаем
-BAN_LIST = [
-    'node_modules', 'venv', '.venv', '__pycache__',
-    '.git', '.idea', '.mypy_cache', '.pytest_cache',
-    'static', 'media'
-]
 
-# Маски env-файлов — максимально расширенные
-ENV_PATTERNS = (
-    '.env',
-    '.env.',   # .env.production, .env.dev и т.п.
-    '.env_',   # .env_local и т.п.
-    '.envexample',  # редкие кастомные штуки
-    'env',     # api.env и т.п.
-)
+BACKUP_DIR_NAME = "env-backup"
+
+# Каталоги, которые не нужно обходить.
+BAN_LIST = {
+    "node_modules",
+    "venv",
+    ".venv",
+    "__pycache__",
+    ".git",
+    ".idea",
+    ".mypy_cache",
+    ".pytest_cache",
+    "static",
+    "media",
+    BACKUP_DIR_NAME,
+}
 
 
 def is_env_file(filename: str) -> bool:
     """Проверяет, является ли файл env-файлом."""
     name = filename.lower()
-    # строго .env
-    if name == '.env':
-        return True
-
-    # .env.*, *.env, *.env.*
-    if name.startswith('.env.') or name.endswith('.env') or '.env.' in name or name.endswith('.env.example'):
-        return True
-
-    # грубая проверка на env в имени (как в api.env)
-    if name.endswith('.env'):
-        return True
-
-    return False
+    return name == ".env" or name.startswith(".env.") or name.endswith(".env") or ".env." in name
 
 
-def collect_envs(source_root: str, target_root: str):
-    """
-    source_root — директория, где лежат проекты (.pedagog, .vrchelper, ...)
-    target_root — директория, куда копируем найденные .env файлы
-    """
+def normalize_path(value: str) -> Path:
+    """Разворачивает пользовательский путь и приводит его к абсолютному виду."""
+    value = value.strip().strip('"').strip("'")
+    return Path(os.path.expandvars(value)).expanduser().resolve()
 
-    # Создаём целевую директорию, если нет
-    os.makedirs(target_root, exist_ok=True)
 
-    # Перебираем ТОЛЬКО папки верхнего уровня — твоих проектов
-    for project_name in os.listdir(source_root):
-        project_path = os.path.join(source_root, project_name)
-        if not os.path.isdir(project_path):
+def prompt_directory(
+    label: str,
+    default: Path,
+    *,
+    must_exist: bool,
+    input_func: Callable[[str], str] = input,
+) -> Path:
+    """Запрашивает каталог, повторяя ввод при некорректном значении."""
+    while True:
+        raw_value = input_func(f"{label} [{default}]: ")
+        path = normalize_path(raw_value) if raw_value.strip() else default.resolve()
+
+        if must_exist and not path.is_dir():
+            print(f"Каталог не найден: {path}")
+            continue
+        if path.exists() and not path.is_dir():
+            print(f"Указанный путь не является каталогом: {path}")
+            continue
+        return path
+
+
+def _is_excluded_directory(path: Path, target_root: Path) -> bool:
+    """Исключает служебные каталоги и текущий каталог бэкапа."""
+    return path.name in BAN_LIST or path.resolve() == target_root
+
+
+def collect_envs(source_root: str | Path, target_root: str | Path) -> int:
+    """Копирует env-файлы проектов, сохраняя их относительную структуру."""
+    source_root = Path(source_root).resolve()
+    target_root = Path(target_root).resolve()
+
+    if not source_root.is_dir():
+        raise NotADirectoryError(f"Каталог-источник не найден: {source_root}")
+
+    target_root.mkdir(parents=True, exist_ok=True)
+    copied_count = 0
+
+    # Каждый каталог верхнего уровня считаем отдельным проектом.
+    for project_path in sorted(source_root.iterdir(), key=lambda path: path.name.lower()):
+        if not project_path.is_dir() or _is_excluded_directory(project_path, target_root):
             continue
 
-        print(f"\n--- Проверяю проект: {project_name} ---")
+        print(f"\n--- Проверяю проект: {project_path.name} ---")
+        found_envs: list[Path] = []
 
-        found_envs = []
-
-        # Рекурсивно проходим проект
         for root, dirs, files in os.walk(project_path):
+            root_path = Path(root)
+            dirs[:] = [
+                directory
+                for directory in dirs
+                if not _is_excluded_directory(root_path / directory, target_root)
+            ]
 
-            # Фильтруем игнорируемые директории
-            dirs[:] = [d for d in dirs if d not in BAN_LIST]
-
-            for file in files:
-                if is_env_file(file):
-                    full_path = os.path.join(root, file)
-                    found_envs.append(full_path)
+            for filename in files:
+                if is_env_file(filename):
+                    found_envs.append(root_path / filename)
 
         if not found_envs:
             print("Нет env-файлов — пропускаю.")
             continue
 
         print(f"Найдено env-файлов: {len(found_envs)}")
+        project_target = target_root / project_path.name
 
-        # Создаём папку проекта в целевой директории
-        project_target = os.path.join(target_root, project_name)
-        os.makedirs(project_target, exist_ok=True)
-
-        # Копируем файлы с сохранением структуры
         for file_path in found_envs:
+            relative_path = file_path.relative_to(project_path)
+            destination = project_target / relative_path
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(file_path, destination)
+            copied_count += 1
+            print(f"- Скопирован: {relative_path}")
 
-            # относительный путь внутри проекта
-            rel_path = os.path.relpath(file_path, project_path)
+    print(f"\nГотово! Скопировано env-файлов: {copied_count}. Результат: {target_root}")
+    return copied_count
 
-            # итоговый путь
-            dest_path = os.path.join(project_target, rel_path)
 
-            # создаём промежуточные директории
-            os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+def main(input_func: Callable[[str], str] = input) -> None:
+    current_directory = Path.cwd().resolve()
+    print("Укажите пути или нажмите Enter, чтобы принять значение по умолчанию.")
 
-            # копируем файл
-            shutil.copy2(file_path, dest_path)
+    source_root = prompt_directory(
+        "Папка-источник",
+        current_directory,
+        must_exist=True,
+        input_func=input_func,
+    )
+    target_parent = prompt_directory(
+        "Папка для сохранения env-backup",
+        current_directory,
+        must_exist=False,
+        input_func=input_func,
+    )
+    target_root = target_parent / BACKUP_DIR_NAME
 
-            print(f"→ Скопировал: {rel_path}")
-
-    print(f"\nГотово! Все env-файлы собраны в {target_root}")
+    print(f"Бэкап будет сохранён в: {target_root}")
+    collect_envs(source_root, target_root)
 
 
 if __name__ == "__main__":
-    # НАСТРОЙКИ ДЛЯ ТЕБЯ — МОЖЕШЬ ПОМЕНЯТЬ ПУТИ
-    SOURCE = r"D:\Programming"
-    TARGET = r"D:\Programming\env-backup"
-
-    collect_envs(SOURCE, TARGET)
+    main()
